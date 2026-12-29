@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 
+from concurrent.futures import ThreadPoolExecutor
 import logging
 import sys
 from collections import OrderedDict
@@ -10,20 +11,20 @@ from typing import List, Optional, Union
 
 import cv2
 import numpy as np
+import safetensors.torch
 import torch
 import typer
 from rich import print
 from rich.logging import RichHandler
 from rich.progress import BarColumn, Progress, TaskID, TimeRemainingColumn
-import safetensors.torch
 
 import utils.dataops as ops
+from utils.architecture.DAT import DATNet as DAT
+from utils.architecture.DAT_variants import DAT_CONFIGS, detect_dat_variant
+from utils.architecture.FDAT import FDATNet as FDAT
 from utils.architecture.RRDB import RRDBNet as ESRGAN
 from utils.architecture.SPSR import SPSRNet as SPSR
 from utils.architecture.SRVGG import SRVGGNetCompact as RealESRGANv2
-from utils.architecture.FDAT import FDATNet as FDAT
-from utils.architecture.DAT import DATNet as DAT
-from utils.architecture.DAT_variants import detect_dat_variant, DAT_CONFIGS
 
 
 class SeamlessOptions(str, Enum):
@@ -40,6 +41,23 @@ class AlphaOptions(str, Enum):
     SWAPPING = "swapping"
 
 
+def _save_png_worker(
+    img_uint8: np.ndarray,
+    output_path: Path,
+    delete_src_path: Optional[Path] = None,
+    compression_level: int = 1,
+) -> None:
+    """Nén PNG mức nhẹ (level=1) và ghi ra đĩa trên luồng nền để GPU không phải chờ."""
+    is_success, im_buf_arr = cv2.imencode(
+        ".png", img_uint8, [cv2.IMWRITE_PNG_COMPRESSION, compression_level]
+    )
+    if not is_success:
+        raise RuntimeError(f"cv2.imencode failure for {output_path}")
+    im_buf_arr.tofile(str(output_path.absolute()))
+    if delete_src_path is not None:
+        delete_src_path.unlink(missing_ok=True)
+
+
 class Upscale:
     model_str: str = None
     input: Path = None
@@ -50,7 +68,6 @@ class Upscale:
     seamless: SeamlessOptions = None
     cpu: bool = None
     fp16: bool = None
-    # device_id: int = None
     cache_max_split_depth: bool = None
     binary_alpha: bool = None
     ternary_alpha: bool = None
@@ -108,10 +125,6 @@ class Upscale:
         self.alpha_boundary_offset = alpha_boundary_offset
         self.alpha_mode = alpha_mode
         self.log = log
-        if self.fp16:
-            torch.set_default_tensor_type(
-                torch.HalfTensor if self.cpu else torch.cuda.HalfTensor
-            )
 
     def run(self) -> None:
         model_chain = (
@@ -150,20 +163,17 @@ class Upscale:
         elif not self.output.exists():
             self.output.mkdir(parents=True)
 
+        fp16_label = "FP16 (autocast)" if (self.fp16 and self.device.type == "cuda") else "FP32"
         print(
-            'Model{:s}: "{:s}"'.format(
+            'Model{:s}: "{:s}" | Precision: {:s}'.format(
                 "s" if len(model_chain) > 1 else "",
-                # ", ".join([Path(x).stem for x in model_chain]),
                 ", ".join([x for x in model_chain]),
+                fp16_label,
             )
         )
 
         images: List[Path] = []
-        # List of extensions: https://docs.opencv.org/4.x/d4/da8/group__imgcodecs.html#ga288b8b3da0892bd651fce07b3bbd3a56
-        # Also gif and tga which seem to be supported as well though are undocumented.
-
-        # Now ESRGAN doesn't ignore files with extensions like .JPG
-        extensions = [
+        extensions = {
             "bmp",
             "dib",
             "jpeg",
@@ -187,110 +197,153 @@ class Upscale:
             "pic",
             "gif",
             "tga",
-        ]
+        }
 
         for file in self.input.glob("**/*.*"):
-            if file.suffix.lower()[1:] in extensions:
+            if file.name.startswith(".") or "__MACOSX" in file.parts:
+                continue
+            if file.is_file() and file.suffix.lower()[1:] in extensions:
                 images.append(file)
 
-        # Store the maximum split depths for each model in the chain
-        # TODO: there might be a better way of doing this but it's good enough for now
+        images.sort()
+        if self.reverse:
+            images.reverse()
+
         split_depths = {}
+        failed_images: List[str] = []
 
-        with Progress(
-            # SpinnerColumn(),
-            "[progress.description]{task.description}",
-            BarColumn(),
-            "[progress.percentage]{task.percentage:>3.0f}%",
-            TimeRemainingColumn(),
-        ) as progress:
-            task_upscaling = progress.add_task("Upscaling", total=len(images))
-            for idx, img_path in enumerate(images, 1):
-                img_input_path_rel = img_path.relative_to(self.input)
-                output_dir = self.output.joinpath(img_input_path_rel).parent
-                img_output_path_rel = output_dir.joinpath(f"{img_path.stem}.png")
-                output_dir.mkdir(parents=True, exist_ok=True)
-                if len(model_chain) == 1:
-                    self.log.info(
-                        f'Processing {str(idx).zfill(len(str(len(images))))}: "{img_input_path_rel}"'
-                    )
-                if self.skip_existing and img_output_path_rel.is_file():
-                    self.log.warning("Already exists, skipping")
-                    if self.delete_input:
-                        img_path.unlink(missing_ok=True)
+        # Giới hạn tối đa 2 luồng lưu PNG và tối đa 4 ảnh chờ ghi để không tốn RAM
+        save_executor = ThreadPoolExecutor(max_workers=2)
+        pending_saves = []
+
+        def drain_saves(max_pending: int = 0) -> None:
+            while len(pending_saves) > max_pending:
+                fut, rel_name = pending_saves.pop(0)
+                try:
+                    fut.result()
+                except Exception as save_err:
+                    self.log.error(f'Failed to save "{rel_name}": {save_err}')
+                    failed_images.append(f"{rel_name} (save: {save_err})")
+
+        try:
+            with Progress(
+                "[progress.description]{task.description}",
+                BarColumn(),
+                "[progress.percentage]{task.percentage:>3.0f}%",
+                TimeRemainingColumn(),
+            ) as progress:
+                task_upscaling = progress.add_task("Upscaling", total=len(images))
+                for idx, img_path in enumerate(images, 1):
+                    img_input_path_rel = img_path.relative_to(self.input)
+                    output_dir = self.output.joinpath(img_input_path_rel).parent
+                    img_output_path_rel = output_dir.joinpath(f"{img_path.stem}.png")
+                    output_dir.mkdir(parents=True, exist_ok=True)
+
+                    if len(model_chain) == 1:
+                        self.log.info(
+                            f'Processing {str(idx).zfill(len(str(len(images))))}: "{img_input_path_rel}"'
+                        )
+                    if self.skip_existing and img_output_path_rel.is_file():
+                        self.log.warning("Already exists, skipping")
+                        if self.delete_input:
+                            img_path.unlink(missing_ok=True)
+                        progress.advance(task_upscaling)
+                        continue
+
+                    try:
+                        img = cv2.imdecode(
+                            np.fromfile(str(img_path.absolute()), dtype=np.uint8),
+                            cv2.IMREAD_UNCHANGED,
+                        )
+                        if img is None:
+                            raise ValueError("Cannot decode image (corrupted or unsupported file)")
+
+                        if len(img.shape) < 3:
+                            img = cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
+
+                        # Seamless modes
+                        if self.seamless == SeamlessOptions.TILE:
+                            img = cv2.copyMakeBorder(img, 16, 16, 16, 16, cv2.BORDER_WRAP)
+                        elif self.seamless == SeamlessOptions.MIRROR:
+                            img = cv2.copyMakeBorder(
+                                img, 16, 16, 16, 16, cv2.BORDER_REFLECT_101
+                            )
+                        elif self.seamless == SeamlessOptions.REPLICATE:
+                            img = cv2.copyMakeBorder(
+                                img, 16, 16, 16, 16, cv2.BORDER_REPLICATE
+                            )
+                        elif self.seamless == SeamlessOptions.ALPHA_PAD:
+                            img = cv2.copyMakeBorder(
+                                img,
+                                16,
+                                16,
+                                16,
+                                16,
+                                cv2.BORDER_CONSTANT,
+                                value=[0, 0, 0, 0],
+                            )
+                        final_scale: int = 1
+
+                        task_model_chain: TaskID = None
+                        if len(model_chain) > 1:
+                            task_model_chain = progress.add_task(
+                                f'{str(idx).zfill(len(str(len(images))))} - "{img_input_path_rel}"',
+                                total=len(model_chain),
+                            )
+                        for i, model_path in enumerate(model_chain):
+                            self.load_model(model_path)
+
+                            if self.cache_max_split_depth and len(split_depths.keys()) > 0:
+                                rlt, depth = ops.auto_split_upscale(
+                                    img,
+                                    self.upscale,
+                                    self.last_scale,
+                                    max_depth=split_depths[i],
+                                )
+                            else:
+                                rlt, depth = ops.auto_split_upscale(
+                                    img, self.upscale, self.last_scale
+                                )
+                                split_depths[i] = depth
+
+                            final_scale *= self.last_scale
+                            img = rlt.astype(np.uint8)
+                            if len(model_chain) > 1:
+                                progress.advance(task_model_chain)
+
+                        if self.seamless:
+                            rlt = self.crop_seamless(rlt, final_scale)
+
+                        rlt_uint8 = np.clip(rlt, 0, 255).astype(np.uint8)
+                        delete_src = img_path if self.delete_input else None
+                        drain_saves(max_pending=3)
+                        fut = save_executor.submit(
+                            _save_png_worker,
+                            rlt_uint8,
+                            img_output_path_rel,
+                            delete_src,
+                            1,
+                        )
+                        pending_saves.append((fut, str(img_input_path_rel)))
+
+                    except KeyboardInterrupt:
+                        raise
+                    except Exception as img_err:
+                        self.log.error(f'Error processing "{img_input_path_rel}": {img_err}')
+                        failed_images.append(f"{img_input_path_rel}: {img_err}")
+                        if self.device.type == "cuda":
+                            torch.cuda.empty_cache()
+
                     progress.advance(task_upscaling)
-                    continue
-                # read image
-                # We use imdecode instead of imread to work around Unicode breakage on Windows.
-                # See https://jdhao.github.io/2019/09/11/opencv_unicode_image_path/
-                img = cv2.imdecode(
-                    np.fromfile(str(img_path.absolute()), dtype=np.uint8),
-                    cv2.IMREAD_UNCHANGED,
-                )
-                if len(img.shape) < 3:
-                    img = cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
+        finally:
+            drain_saves(max_pending=0)
+            save_executor.shutdown(wait=True)
 
-                # Seamless modes
-                if self.seamless == SeamlessOptions.TILE:
-                    img = cv2.copyMakeBorder(img, 16, 16, 16, 16, cv2.BORDER_WRAP)
-                elif self.seamless == SeamlessOptions.MIRROR:
-                    img = cv2.copyMakeBorder(
-                        img, 16, 16, 16, 16, cv2.BORDER_REFLECT_101
-                    )
-                elif self.seamless == SeamlessOptions.REPLICATE:
-                    img = cv2.copyMakeBorder(img, 16, 16, 16, 16, cv2.BORDER_REPLICATE)
-                elif self.seamless == SeamlessOptions.ALPHA_PAD:
-                    img = cv2.copyMakeBorder(
-                        img, 16, 16, 16, 16, cv2.BORDER_CONSTANT, value=[0, 0, 0, 0]
-                    )
-                final_scale: int = 1
-
-                task_model_chain: TaskID = None
-                if len(model_chain) > 1:
-                    task_model_chain = progress.add_task(
-                        f'{str(idx).zfill(len(str(len(images))))} - "{img_input_path_rel}"',
-                        total=len(model_chain),
-                    )
-                for i, model_path in enumerate(model_chain):
-                    img_height, img_width = img.shape[:2]
-
-                    # Load the model so we can access the scale
-                    self.load_model(model_path)
-
-                    if self.cache_max_split_depth and len(split_depths.keys()) > 0:
-                        rlt, depth = ops.auto_split_upscale(
-                            img,
-                            self.upscale,
-                            self.last_scale,
-                            max_depth=split_depths[i],
-                        )
-                    else:
-                        rlt, depth = ops.auto_split_upscale(
-                            img, self.upscale, self.last_scale
-                        )
-                        split_depths[i] = depth
-
-                    final_scale *= self.last_scale
-
-                    # This is for model chaining
-                    img = rlt.astype("uint8")
-                    if len(model_chain) > 1:
-                        progress.advance(task_model_chain)
-
-                if self.seamless:
-                    rlt = self.crop_seamless(rlt, final_scale)
-
-                # We use imencode instead of imwrite to work around Unicode breakage on Windows.
-                # See https://jdhao.github.io/2019/09/11/opencv_unicode_image_path/
-                is_success, im_buf_arr = cv2.imencode(".png", rlt)
-                if not is_success:
-                    raise Exception("cv2.imencode failure")
-                im_buf_arr.tofile(str(img_output_path_rel.absolute()))
-
-                if self.delete_input:
-                    img_path.unlink(missing_ok=True)
-
-                progress.advance(task_upscaling)
+        if failed_images:
+            self.log.warning(
+                f"Completed with {len(failed_images)} failed image(s): "
+                + ", ".join(failed_images[:5])
+            )
 
     def __check_model_path(self, model_path: str) -> str:
         if Path(model_path).is_file():
@@ -301,28 +354,26 @@ class Upscale:
             self.log.error(f'Model "{model_path}" does not exist.')
             sys.exit(1)
 
-    # This code is a somewhat modified version of BlueAmulet's fork of ESRGAN by Xinntao
     def process(self, img: np.ndarray):
         """
-        Does the processing part of ESRGAN. This method only exists because the same block of code needs to be ran twice for images with transparency.
-
-                Parameters:
-                        img (array): The image to process
-
-                Returns:
-                        rlt (array): The processed image
+        Does the processing part of ESRGAN using torch.inference_mode() and safe CUDA FP16 autocast.
         """
         if img.shape[2] == 3:
             img = img[:, :, [2, 1, 0]]
         elif img.shape[2] == 4:
             img = img[:, :, [2, 1, 0, 3]]
-        img = torch.from_numpy(np.transpose(img, (2, 0, 1))).float()
-        if self.fp16:
-            img = img.half()
-        img_LR = img.unsqueeze(0)
-        img_LR = img_LR.to(self.device)
+        img_tensor = torch.from_numpy(np.transpose(img, (2, 0, 1))).float()
+        img_LR = img_tensor.unsqueeze(0).to(self.device)
 
-        output = self.model(img_LR).data.squeeze(0).float().cpu().clamp_(0, 1).numpy()
+        use_amp = self.fp16 and self.device.type == "cuda"
+        with torch.inference_mode():
+            if use_amp:
+                with torch.amp.autocast("cuda", dtype=torch.float16):
+                    output_tensor = self.model(img_LR)
+            else:
+                output_tensor = self.model(img_LR)
+            output = output_tensor.squeeze(0).float().cpu().clamp_(0, 1).numpy()
+
         if output.shape[0] == 3:
             output = output[[2, 1, 0], :, :]
         elif output.shape[0] == 4:
@@ -332,18 +383,16 @@ class Upscale:
 
     def load_model(self, model_path: str):
         if model_path != self.last_model:
-            # interpolating OTF, example: 4xBox:25&4xPSNR:75
             if (":" in model_path or "@" in model_path) and (
                 "&" in model_path or "|" in model_path
             ):
                 interps = model_path.split("&")[:2]
                 model_1_path = interps[0].split("@")[0]
                 model_2_path = interps[1].split("@")[0]
-                
-                # Load each model using appropriate method based on file extension
+
                 model_1 = self._load_state_dict(model_1_path)
                 model_2 = self._load_state_dict(model_2_path)
-                
+
                 state_dict = OrderedDict()
                 for k, v_1 in model_1.items():
                     v_2 = model_2[k]
@@ -367,7 +416,10 @@ class Upscale:
                 self.last_model = model_path
                 self.last_kind = "RealESRGAN-v2"
             # FDAT (Fast Dual Aggregation Transformer)
-            elif "conv_first.weight" in state_dict and "groups.0.blocks.0.n1.weight" in state_dict:
+            elif (
+                "conv_first.weight" in state_dict
+                and "groups.0.blocks.0.n1.weight" in state_dict
+            ):
                 self.model = FDAT(state_dict)
                 self.last_in_nc = self.model.in_nc
                 self.last_out_nc = self.model.out_nc
@@ -400,10 +452,16 @@ class Upscale:
             # Check for unsupported architectures
             elif self._is_unsupported_architecture(state_dict):
                 unsupported_type = self._detect_unsupported_architecture(state_dict)
-                self.log.error(f'Unsupported model architecture "{unsupported_type}" in model "{model_path}".')
-                self.log.error('This model architecture is not currently supported by this upscaler.')
+                self.log.error(
+                    f'Unsupported model architecture "{unsupported_type}" in model "{model_path}".'
+                )
+                self.log.error(
+                    "This model architecture is not currently supported by this upscaler."
+                )
                 if unsupported_type == "DAT2":
-                    self.log.error('DAT2 models require a different architecture implementation.')
+                    self.log.error(
+                        "DAT2 models require a different architecture implementation."
+                    )
                 sys.exit(1)
             # Regular ESRGAN, "new-arch" ESRGAN, Real-ESRGAN v1
             else:
@@ -418,110 +476,48 @@ class Upscale:
 
             del state_dict
         self.model.eval()
-        for k, v in self.model.named_parameters():
+        for _, v in self.model.named_parameters():
             v.requires_grad = False
         self.model = self.model.to(self.device)
         self.last_model = model_path
 
     def _load_state_dict(self, model_path: str):
-        """
-        Load a state dictionary from either a .pth or .safetensors file.
-        
-        Args:
-            model_path (str): Path to the model file
-            
-        Returns:
-            dict: The loaded state dictionary
-        """
+        """Load a state dictionary from either a .pth or .safetensors file."""
         model_path_obj = Path(model_path)
-        
-        if model_path_obj.suffix.lower() == '.safetensors':
-            # Load safetensors file
+        if model_path_obj.suffix.lower() == ".safetensors":
             return safetensors.torch.load_file(model_path)
-        else:
-            # Load PyTorch file (.pth, .pt, etc.)
-            # Map to CPU if using CPU mode
-            map_location = "cpu" if self.cpu else None
-            return torch.load(model_path, weights_only=False, map_location=map_location)
+        map_location = "cpu" if self.cpu else None
+        return torch.load(model_path, weights_only=False, map_location=map_location)
 
     def _is_dat_architecture(self, state_dict):
-        """
-        Check if the model uses DAT (Dual Aggregation Transformer) architecture.
-        
-        Args:
-            state_dict (dict): The model state dictionary
-            
-        Returns:
-            bool: True if the architecture is DAT
-        """
-        # DAT models have these characteristic keys:
-        # - conv_first layer
-        # - layers.X.blocks.Y pattern (residual groups with blocks)
-        # - before_RG layer (before residual groups)
-        # - attn modules in blocks
-        
-        has_conv_first = 'conv_first.weight' in state_dict
-        has_layers = any('layers.' in key for key in state_dict.keys())
-        has_blocks = any('blocks.' in key for key in state_dict.keys()) 
-        has_before_rg = any('before_RG' in key for key in state_dict.keys())
-        has_attn = any('attn.' in key for key in state_dict.keys())
-        
-        # Check for the specific DAT pattern: layers.X.blocks.Y.attn structure
-        has_dat_pattern = False
-        for key in state_dict.keys():
-            if 'layers.' in key and 'blocks.' in key and 'attn.' in key:
-                has_dat_pattern = True
-                break
-        
-        # DAT should have conv_first, layers with blocks, and attention modules
-        return has_conv_first and has_layers and has_blocks and has_attn and has_dat_pattern
+        has_conv_first = "conv_first.weight" in state_dict
+        has_layers = any("layers." in key for key in state_dict.keys())
+        has_blocks = any("blocks." in key for key in state_dict.keys())
+        has_attn = any("attn." in key for key in state_dict.keys())
+        has_dat_pattern = any(
+            "layers." in key and "blocks." in key and "attn." in key
+            for key in state_dict.keys()
+        )
+        return (
+            has_conv_first
+            and has_layers
+            and has_blocks
+            and has_attn
+            and has_dat_pattern
+        )
 
     def _is_unsupported_architecture(self, state_dict):
-        """
-        Check if the model uses an unsupported architecture.
-        
-        Args:
-            state_dict (dict): The model state dictionary
-            
-        Returns:
-            bool: True if the architecture is unsupported
-        """
-        # Since we now support DAT, we need to check for other unsupported patterns
-        # For now, we'll return False as we support most common architectures
-        # This can be extended in the future for truly unsupported architectures
         return False
-    
+
     def _detect_unsupported_architecture(self, state_dict):
-        """
-        Detect the specific unsupported architecture type.
-        
-        Args:
-            state_dict (dict): The model state dictionary
-            
-        Returns:
-            str: The architecture type name
-        """
-        # Check for DAT2 pattern
         sample_keys = list(state_dict.keys())[:10]
         for key in sample_keys:
             if "layers." in key and "blocks." in key and "attn.attns." in key:
                 return "DAT2"
-        
         return "Unknown"
 
-    # This code is a somewhat modified version of BlueAmulet's fork of ESRGAN by Xinntao
     def upscale(self, img: np.ndarray) -> np.ndarray:
-        """
-        Upscales the image passed in with the specified model
-
-                Parameters:
-                        img: The image to upscale
-                        model_path (string): The model to use
-
-                Returns:
-                        output: The processed image
-        """
-
+        """Upscales the image passed in with the specified model."""
         img = img * 1.0 / np.iinfo(img.dtype).max
 
         if (
@@ -530,7 +526,6 @@ class Upscale:
             and self.last_in_nc == 3
             and self.last_out_nc == 3
         ):
-            # Fill alpha with white and with black, remove the difference
             if self.alpha_mode == AlphaOptions.BG_DIFFERENCE:
                 img1 = np.copy(img[:, :, :3])
                 img2 = np.copy(img[:, :, :3])
@@ -543,7 +538,6 @@ class Upscale:
                 alpha = 1 - np.mean(output2 - output1, axis=2)
                 output = np.dstack((output1, alpha))
                 output = np.clip(output, 0, 1)
-            # Upscale the alpha channel itself as its own image
             elif self.alpha_mode == AlphaOptions.ALPHA_SEPARATELY:
                 img1 = np.copy(img[:, :, :3])
                 img2 = cv2.merge((img[:, :, 3], img[:, :, 3], img[:, :, 3]))
@@ -557,7 +551,6 @@ class Upscale:
                         output2[:, :, 0],
                     )
                 )
-            # Use the alpha channel like a regular channel
             elif self.alpha_mode == AlphaOptions.SWAPPING:
                 img1 = cv2.merge((img[:, :, 0], img[:, :, 1], img[:, :, 2]))
                 img2 = cv2.merge((img[:, :, 1], img[:, :, 2], img[:, :, 3]))
@@ -571,7 +564,6 @@ class Upscale:
                         output2[:, :, 2],
                     )
                 )
-            # Remove alpha
             else:
                 img1 = np.copy(img[:, :, :3])
                 output = self.process(img1)
@@ -601,16 +593,14 @@ class Upscale:
                 img = np.tile(
                     np.expand_dims(img, axis=2), (1, 1, min(self.last_in_nc, 3))
                 )
-            if img.shape[2] > self.last_in_nc:  # remove extra channels
+            if img.shape[2] > self.last_in_nc:
                 self.log.warning("Truncating image channels")
                 img = img[:, :, : self.last_in_nc]
-            # pad with solid alpha channel
             elif img.shape[2] == 3 and self.last_in_nc == 4:
                 img = np.dstack((img, np.full(img.shape[:-1], 1.0)))
             output = self.process(img)
 
         output = (output * 255.0).round()
-
         return output
 
     def crop_seamless(self, img: np.ndarray, scale: int) -> np.ndarray:
@@ -654,7 +644,7 @@ def main(
         False,
         "--floating-point-16",
         "-fp16",
-        help="Use FloatingPoint16/Halftensor type for images.",
+        help="Use safe CUDA FP16 autocast for faster upscaling and lower VRAM.",
     ),
     device_id: int = typer.Option(
         0, "--device-id", "-did", help="The numerical ID of the GPU you want to use."
@@ -703,13 +693,10 @@ def main(
     ),
 ):
     logging.basicConfig(
-        # On Google Colab additional messages override the progressbar, so now
-        # the logging level by default is set to ERROR.
         level=logging.DEBUG if verbose else logging.ERROR,
         format="%(message)s",
         datefmt="[%X]",
         handlers=[RichHandler(markup=True)],
-        # handlers=[RichHandler(markup=True, rich_tracebacks=True)],
     )
 
     upscale = Upscale(
